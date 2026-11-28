@@ -405,7 +405,7 @@ export interface SpatialSqlResult {
 export function executeSpatialSql(
   dataset: AerodromeDataset,
   sqlQuery: string,
-  engine: 'postgres' | 'sqlite' = 'postgres'
+  engine: 'postgres' | 'sqlite' = 'sqlite'
 ): SpatialSqlResult {
   const startTime = performance.now();
   const lowerSql = sqlQuery.toLowerCase();

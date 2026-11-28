@@ -288,7 +288,8 @@ export function executeMCPTool(
 
       case 'do272_spatial_sql': {
         const sql = String(args.sql || 'SELECT designator, length_m FROM do272_runways WHERE length_m > 3000');
-        const result = executeSpatialSql(dataset, sql, 'postgres');
+        const engine = args.engine === 'postgres' ? 'postgres' : 'sqlite';
+        const result = executeSpatialSql(dataset, sql, engine);
         const formattedRows = result.rows.map((row) => {
           const obj: Record<string, unknown> = {};
           result.columns.forEach((col, idx) => {

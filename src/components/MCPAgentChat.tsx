@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import {
   AerodromeDataset,
+  OsmFeature,
   TaxiRouteResult,
   AnyDO272Feature,
 } from '../types/do272';
@@ -33,12 +34,14 @@ import {
 
 interface MCPAgentChatProps {
   dataset: AerodromeDataset;
+  osmFeatures?: OsmFeature[];
   onApplyMapGeometry: (payload: AgentMapSyncPayload) => void;
   onNavigateToMap?: () => void;
 }
 
 export const MCPAgentChat: React.FC<MCPAgentChatProps> = ({
   dataset,
+  osmFeatures = [],
   onApplyMapGeometry,
   onNavigateToMap,
 }) => {
@@ -82,7 +85,7 @@ I am connected to the local DO-272 MCP Tool Server exposing 5 spatial analysis c
     setIsProcessing(true);
 
     try {
-      const response = await runMCPAgent(query, dataset, messages);
+      const response = await runMCPAgent(query, dataset, messages, osmFeatures);
       setMessages((prev) => [...prev, response]);
 
       // Automatically open thought for the newest response

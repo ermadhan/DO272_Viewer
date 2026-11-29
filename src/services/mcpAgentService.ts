@@ -11,6 +11,7 @@ import {
   DO272ValidationReport,
   ObstacleCheckResult,
   TaxiRouteResult,
+  OsmFeature,
 } from '../types/do272';
 import {
   validateDO272Compliance,
@@ -161,7 +162,8 @@ export interface AgentMessage {
 export function executeMCPTool(
   toolName: string,
   args: Record<string, unknown>,
-  dataset: AerodromeDataset
+  dataset: AerodromeDataset,
+  osmFeatures: OsmFeature[] = []
 ): { latencyMs: number; response: JsonRpcResponse } {
   const start = performance.now();
   const reqId = `req-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
@@ -191,29 +193,69 @@ export function executeMCPTool(
       case 'do272_find_taxi_route': {
         const originQuery = String(args.origin || '').trim();
         const destQuery = String(args.destination || '').trim();
+        const originNorm = originQuery.toLowerCase();
+        const destNorm = destQuery.toLowerCase();
 
-        // Match origin feature or fallback to first stand/holding line
         const stands = dataset.features.filter((f) => f.featureClass === 'ParkingStandArea');
         const holds = dataset.features.filter((f) => f.featureClass === 'RunwayHoldingPosition');
-
-        let originFeature = dataset.features.find(
-          (f) =>
-            f.id.toLowerCase() === originQuery.toLowerCase() ||
-            f.designator.toLowerCase().includes(originQuery.toLowerCase())
+        const runways = dataset.features.filter((f) => f.featureClass === 'RunwayElement');
+        const osmStands = osmFeatures.filter(
+          (f) => f.aeroway === 'parking_position' && Boolean(f.designator)
         );
-        let destFeature = dataset.features.find(
-          (f) =>
-            f.id.toLowerCase() === destQuery.toLowerCase() ||
-            f.designator.toLowerCase().includes(destQuery.toLowerCase())
+        const osmHolds = osmFeatures.filter(
+          (f) => f.aeroway === 'holding_position' && Boolean(f.designator)
         );
 
-        if (!originFeature && stands.length > 0) originFeature = stands[0];
-        if (!destFeature && holds.length > 0) destFeature = holds[0];
+        const matchFeature = (
+          queryNorm: string,
+          curated: typeof dataset.features,
+          osm: OsmFeature[]
+        ): string | null => {
+          if (!queryNorm) return null;
+          const exactCurated = curated.find(
+            (f) =>
+              f.id.toLowerCase() === queryNorm ||
+              (f.designator && f.designator.trim().toLowerCase() === queryNorm)
+          );
+          if (exactCurated) return exactCurated.id;
 
-        const originId = originFeature?.id || 'STAND-1';
-        const destId = destFeature?.id || 'HOLD-1';
+          const exactOsm = osm.find(
+            (f) =>
+              f.id.toLowerCase() === queryNorm ||
+              (f.designator && f.designator.trim().toLowerCase() === queryNorm)
+          );
+          if (exactOsm) return exactOsm.id;
 
-        const routeResult = calculateTaxiRoute(dataset, originId, destId);
+          const partialCurated = curated.find(
+            (f) =>
+              (f.designator && f.designator.toLowerCase().includes(queryNorm)) ||
+              f.id.toLowerCase().includes(queryNorm)
+          );
+          if (partialCurated) return partialCurated.id;
+
+          const partialOsm = osm.find(
+            (f) =>
+              (f.designator && f.designator.toLowerCase().includes(queryNorm)) ||
+              f.id.toLowerCase().includes(queryNorm)
+          );
+          if (partialOsm) return partialOsm.id;
+
+          return null;
+        };
+
+        const originId =
+          matchFeature(originNorm, dataset.features, osmFeatures) ||
+          stands[0]?.id ||
+          osmStands[0]?.id ||
+          'STAND-1';
+        const destId =
+          matchFeature(destNorm, dataset.features, osmFeatures) ||
+          holds[0]?.id ||
+          osmHolds[0]?.id ||
+          runways[0]?.id ||
+          'HOLD-1';
+
+        const routeResult = calculateTaxiRoute(dataset, originId, destId, osmFeatures);
 
         resultData = {
           tool: 'do272_find_taxi_route',
@@ -356,7 +398,8 @@ export function executeMCPTool(
 export async function runMCPAgent(
   prompt: string,
   dataset: AerodromeDataset,
-  conversationHistory: AgentMessage[] = []
+  conversationHistory: AgentMessage[] = [],
+  osmFeatures: OsmFeature[] = []
 ): Promise<AgentMessage> {
   const p = prompt.toLowerCase();
   const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -382,21 +425,45 @@ export async function runMCPAgent(
     // Auto-detect origin stand and destination hold point from text or use airport defaults
     const stands = dataset.features.filter((f): f is ParkingStandFeature => f.featureClass === 'ParkingStandArea');
     const holds = dataset.features.filter((f) => f.featureClass === 'RunwayHoldingPosition');
+    const runways = dataset.features.filter((f) => f.featureClass === 'RunwayElement');
+    const osmStands = osmFeatures.filter(
+      (f) => f.aeroway === 'parking_position' && Boolean(f.designator)
+    );
+    const osmHolds = osmFeatures.filter(
+      (f) => f.aeroway === 'holding_position' && Boolean(f.designator)
+    );
 
-    let origin = stands[0]?.designator || 'Gate A1';
-    let destination = holds[0]?.designator || 'HOLD RWY 28L';
+    let origin = stands[0]?.designator || osmStands[0]?.designator || 'Gate A1';
+    let destination =
+      holds[0]?.designator || osmHolds[0]?.designator || runways[0]?.designator || 'HOLD RWY 28L';
 
-    for (const s of stands) {
-      if (p.includes(s.designator.toLowerCase()) || (s.standNumber && p.includes(s.standNumber.toLowerCase()))) {
-        origin = s.designator;
-        break;
-      }
+    const matchedStand =
+      [...stands]
+        .sort((a, b) => b.designator.length - a.designator.length)
+        .find(
+          (s) =>
+            p.includes(s.designator.toLowerCase()) ||
+            (s.standNumber && p.includes(s.standNumber.toLowerCase()))
+        ) ||
+      [...osmStands]
+        .sort((a, b) => b.designator.length - a.designator.length)
+        .find((s) => p.includes(s.designator.toLowerCase()));
+    if (matchedStand) {
+      origin = matchedStand.designator;
     }
-    for (const h of holds) {
-      if (p.includes(h.designator.toLowerCase())) {
-        destination = h.designator;
-        break;
-      }
+
+    const matchedHold =
+      [...holds]
+        .sort((a, b) => b.designator.length - a.designator.length)
+        .find((h) => p.includes(h.designator.toLowerCase())) ||
+      [...osmHolds]
+        .sort((a, b) => b.designator.length - a.designator.length)
+        .find((h) => p.includes(h.designator.toLowerCase())) ||
+      [...runways]
+        .sort((a, b) => b.designator.length - a.designator.length)
+        .find((r) => p.includes(r.designator.toLowerCase()));
+    if (matchedHold) {
+      destination = matchedHold.designator;
     }
 
     toolArgs = {
@@ -434,7 +501,7 @@ export async function runMCPAgent(
   }
 
   // Execute tool call via MCP protocol
-  const { latencyMs, response } = executeMCPTool(toolToInvoke, toolArgs, dataset);
+  const { latencyMs, response } = executeMCPTool(toolToInvoke, toolArgs, dataset, osmFeatures);
 
   const toolInvocation: AgentToolInvocation = {
     toolName: toolToInvoke,
@@ -499,12 +566,11 @@ Click the **View Inconsistencies on Map** button below to highlight affected fea
       hold_positions_encountered: string[];
     };
 
-    const stands = dataset.features.filter((f) => f.featureClass === 'ParkingStandArea');
-    const holds = dataset.features.filter((f) => f.featureClass === 'RunwayHoldingPosition');
     const routeObj = calculateTaxiRoute(
       dataset,
-      stands.find((s) => s.designator === res.origin)?.id || stands[0]?.id || '',
-      holds.find((h) => h.designator === res.destination)?.id || holds[0]?.id || ''
+      String(toolArgs.origin || res.origin || ''),
+      String(toolArgs.destination || res.destination || ''),
+      osmFeatures
     );
 
     finalContent = `Calculated optimal ground taxi trajectory between **${res.origin}** and **${res.destination}** at **${dataset.icao}**:

@@ -496,6 +496,7 @@ export default function App() {
                   <div className="w-[520px] h-full z-30 p-3 bg-slate-950/90 backdrop-blur-md border-l border-slate-800 shadow-2xl flex flex-col">
                     <SpatialAnalysisHUD
                       dataset={currentDataset}
+                      osmFeatures={osmSnapshot?.dataset.features}
                       activeRoute={activeRoute}
                       setActiveRoute={setActiveRoute}
                       onHighlightFeatures={(ids) => setHighlightedFeatureIds(ids)}
@@ -515,6 +516,7 @@ export default function App() {
                   <div className="w-[660px] h-full z-30 p-3 bg-slate-950/95 backdrop-blur-md border-l border-slate-800 shadow-2xl flex flex-col">
                     <MCPAgentChat
                       dataset={currentDataset}
+                      osmFeatures={osmSnapshot?.dataset.features}
                       onApplyMapGeometry={handleApplyAgentGeometry}
                       onNavigateToMap={() => {}}
                     />

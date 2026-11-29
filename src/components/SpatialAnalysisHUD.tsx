@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import {
   AerodromeDataset,
+  OsmFeature,
   TaxiRouteResult,
   ObstacleCheckResult,
 } from '../types/do272';
@@ -8,7 +9,9 @@ import {
   calculateTaxiRoute,
   evaluateObstacleClearances,
   executeSpatialSql,
+  getOsmTaxiwayLines,
   SpatialSqlResult,
+  TaxiNetworkPreference,
 } from '../services/spatialEngine';
 import {
   DatabaseEngine,
@@ -34,6 +37,7 @@ import {
 
 interface SpatialAnalysisHUDProps {
   dataset: AerodromeDataset;
+  osmFeatures?: OsmFeature[];
   activeRoute: TaxiRouteResult | null;
   setActiveRoute: (route: TaxiRouteResult | null) => void;
   onHighlightFeatures: (ids: string[]) => void;
@@ -43,6 +47,7 @@ interface SpatialAnalysisHUDProps {
 
 export const SpatialAnalysisHUD: React.FC<SpatialAnalysisHUDProps> = ({
   dataset,
+  osmFeatures = [],
   activeRoute,
   setActiveRoute,
   onHighlightFeatures,
@@ -50,18 +55,56 @@ export const SpatialAnalysisHUD: React.FC<SpatialAnalysisHUDProps> = ({
   onToggleDatabaseEngine,
 }) => {
   const [activeTab, setActiveTab] = useState<'routing' | 'obstacles' | 'sql' | 'schema'>('routing');
+  const [networkPreference, setNetworkPreference] = useState<TaxiNetworkPreference>('auto');
 
-  // Find routing origins (exits/guidance lines) and destinations (parking stands)
-  const originOptions = dataset.features.filter(
-    (f) =>
-      f.featureClass === 'TaxiwayGuidanceLine' ||
-      f.featureClass === 'RunwayThreshold' ||
-      f.featureClass === 'RunwayHoldingPosition'
-  );
+  const osmTaxiwayLines = getOsmTaxiwayLines(osmFeatures);
+  const curatedGuidanceCount = dataset.features.filter(
+    (f) => f.featureClass === 'TaxiwayGuidanceLine' || f.featureClass === 'StandGuidanceLine'
+  ).length;
+  const usingOsmNetwork =
+    networkPreference === 'osm'
+      ? osmTaxiwayLines.length > 0
+      : networkPreference === 'curated'
+        ? curatedGuidanceCount === 0 && osmTaxiwayLines.length > 0
+        : osmTaxiwayLines.length > 0;
 
-  const destinationOptions = dataset.features.filter(
-    (f) => f.featureClass === 'ParkingStandArea'
-  );
+  // Build routing origins (holds/thresholds/guidance/runways) and destinations (stands + OSM parking positions)
+  const curatedOrigins = dataset.features
+    .filter(
+      (f) =>
+        f.featureClass === 'TaxiwayGuidanceLine' ||
+        f.featureClass === 'RunwayThreshold' ||
+        f.featureClass === 'RunwayHoldingPosition'
+    )
+    .map((f) => ({ id: f.id, label: `${f.designator} (${f.featureClass})` }));
+
+  const fallbackRunwayOrigins =
+    curatedOrigins.length === 0
+      ? dataset.features
+          .filter((f) => f.featureClass === 'RunwayElement')
+          .map((f) => ({ id: f.id, label: `${f.designator || f.id} (Runway)` }))
+      : [];
+
+  const osmNamedHolds = osmFeatures
+    .filter((f) => f.aeroway === 'holding_position' && Boolean(f.designator?.trim()))
+    .slice(0, 25)
+    .map((f) => ({ id: f.id, label: `${f.designator} (OSM Hold)` }));
+
+  const originOptions = [...curatedOrigins, ...fallbackRunwayOrigins, ...osmNamedHolds];
+
+  const curatedDestinations = dataset.features
+    .filter((f) => f.featureClass === 'ParkingStandArea' || f.featureClass === 'ParkingStandLocation')
+    .map((f) => ({
+      id: f.id,
+      label: `${f.designator} (${f.properties?.terminal || 'Apron'})`,
+    }));
+
+  const osmStands = osmFeatures
+    .filter((f) => f.aeroway === 'parking_position' && Boolean(f.designator?.trim()))
+    .slice(0, 60)
+    .map((f) => ({ id: f.id, label: `${f.designator} (OSM Stand)` }));
+
+  const destinationOptions = [...curatedDestinations, ...osmStands];
 
   // Ground Routing State
   const [originKey, setOriginKey] = useState<string>(() => originOptions[0]?.id || 'SFO-TGL-EXIT-28L-F');
@@ -81,7 +124,7 @@ export const SpatialAnalysisHUD: React.FC<SpatialAnalysisHUDProps> = ({
   const [copiedDdl, setCopiedDdl] = useState<boolean>(false);
   const [selectedSchemaTable, setSelectedSchemaTable] = useState<string>('do272_features');
 
-  // Auto-sync origin and destination when switching between aerodromes
+  // Auto-sync origin and destination when switching between aerodromes or OSM snapshots
   useEffect(() => {
     if (originOptions.length > 0 && !originOptions.some((o) => o.id === originKey)) {
       setOriginKey(originOptions[0].id);
@@ -92,10 +135,16 @@ export const SpatialAnalysisHUD: React.FC<SpatialAnalysisHUDProps> = ({
     setActiveRoute(null);
     setHasEvaluatedObstacles(false);
     setObstacleResults([]);
-  }, [dataset.icao]);
+  }, [dataset.icao, osmFeatures.length]);
 
   const handleSolveRoute = () => {
-    const route = calculateTaxiRoute(dataset, originKey, destinationKey);
+    const route = calculateTaxiRoute(
+      dataset,
+      originKey,
+      destinationKey,
+      osmFeatures,
+      networkPreference
+    );
     setActiveRoute(route);
   };
 
@@ -210,7 +259,7 @@ export const SpatialAnalysisHUD: React.FC<SpatialAnalysisHUDProps> = ({
                   >
                     {originOptions.map((opt) => (
                       <option key={opt.id} value={opt.id}>
-                        {opt.designator} ({opt.featureClass})
+                        {opt.label}
                       </option>
                     ))}
                   </select>
@@ -227,14 +276,57 @@ export const SpatialAnalysisHUD: React.FC<SpatialAnalysisHUDProps> = ({
                   >
                     {destinationOptions.map((opt) => (
                       <option key={opt.id} value={opt.id}>
-                        {opt.designator} ({opt.properties?.terminal || 'Apron'})
+                        {opt.label}
                       </option>
                     ))}
                   </select>
                 </div>
               </div>
 
-              <div className="flex items-center gap-3 pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 pt-1">
+                <span>
+                  Network:{' '}
+                  <strong className={usingOsmNetwork ? 'text-pink-300' : 'text-amber-300'}>
+                    {usingOsmNetwork
+                      ? `Actual OSM Taxiways (${osmTaxiwayLines.length} segments)`
+                      : `DO-272 Guidance Lines (${curatedGuidanceCount} segments)`}
+                  </strong>
+                </span>
+                {osmTaxiwayLines.length > 0 && curatedGuidanceCount > 0 && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNetworkPreference('auto');
+                        setActiveRoute(null);
+                      }}
+                      className={`px-2 py-0.5 rounded border text-[10px] cursor-pointer ${
+                        usingOsmNetwork
+                          ? 'bg-pink-950/60 border-pink-700 text-pink-200'
+                          : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      OSM Taxiways
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNetworkPreference('curated');
+                        setActiveRoute(null);
+                      }}
+                      className={`px-2 py-0.5 rounded border text-[10px] cursor-pointer ${
+                        !usingOsmNetwork
+                          ? 'bg-amber-950/60 border-amber-700 text-amber-200'
+                          : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      DO-272 Seed
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 pt-1">
                 <button
                   onClick={handleSolveRoute}
                   className="flex items-center gap-2 px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white font-semibold rounded-lg transition-colors text-xs shadow-md cursor-pointer"

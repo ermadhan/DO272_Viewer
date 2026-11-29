@@ -5,13 +5,17 @@
 
 import {
   AerodromeDataset,
+  AnyDO272Feature,
   TaxiRouteResult,
   ObstacleCheckResult,
   VerticalStructureFeature,
   RunwayFeature,
   InconsistencyReport,
   DO272ValidationReport,
+  OsmFeature,
 } from '../types/do272';
+
+export type TaxiNetworkPreference = 'auto' | 'osm' | 'curated';
 
 /**
  * Calculates Euclidean distance between two GPS coordinates in meters using Haversine formula
@@ -70,147 +74,483 @@ export function distanceToRunwayMeters(
   return minDist;
 }
 
+function projectPointOnSegment(
+  point: [number, number],
+  segStart: [number, number],
+  segEnd: [number, number]
+): { projected: [number, number]; t: number; distanceMeters: number } {
+  const lat = point[0];
+  const scaleLon = Math.cos((lat * Math.PI) / 180) * 111320;
+  const scaleLat = 111320;
+
+  const ax = segStart[1] * scaleLon;
+  const ay = segStart[0] * scaleLat;
+  const bx = segEnd[1] * scaleLon;
+  const by = segEnd[0] * scaleLat;
+  const px = point[1] * scaleLon;
+  const py = point[0] * scaleLat;
+
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  const t = lenSq === 0 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  const projected: [number, number] = [
+    segStart[0] + (segEnd[0] - segStart[0]) * t,
+    segStart[1] + (segEnd[1] - segStart[1]) * t,
+  ];
+  return {
+    projected,
+    t,
+    distanceMeters: haversineDistanceMeters(point, projected),
+  };
+}
+
+function extractAnchorCoordinate(
+  feature: AnyDO272Feature | OsmFeature
+): [number, number] | null {
+  const coords = feature.coordinates;
+  if (!Array.isArray(coords) || coords.length === 0) return null;
+
+  if (typeof coords[0] === 'number') {
+    return coords as [number, number];
+  }
+
+  if (feature.geometryType === 'GeometryCollection') {
+    const firstRing = (coords as [number, number][][])[0];
+    return firstRing?.[0] ?? null;
+  }
+
+  const pts = coords as [number, number][];
+  if (pts.length === 0) return null;
+
+  const isPolygonClass =
+    'featureClass' in feature &&
+    [
+      'ParkingStandArea',
+      'ApronElement',
+      'ApronShoulder',
+      'DeicingArea',
+      'HotSpot',
+      'RunwaySafetyArea',
+      'RunwayEndSafetyArea',
+      'ObjectFreeArea',
+      'ObstacleFreeZone',
+      'RunwayElement',
+      'TaxiwayElement',
+    ].includes(feature.featureClass);
+
+  if (feature.geometryType === 'Polygon' || (isPolygonClass && pts.length >= 3)) {
+    const last = pts[pts.length - 1];
+    const uniquePts =
+      pts.length > 1 && pts[0][0] === last[0] && pts[0][1] === last[1]
+        ? pts.slice(0, -1)
+        : pts;
+    const sumLat = uniquePts.reduce((acc, p) => acc + p[0], 0);
+    const sumLng = uniquePts.reduce((acc, p) => acc + p[1], 0);
+    return [sumLat / uniquePts.length, sumLng / uniquePts.length];
+  }
+
+  // For RunwayThreshold / DisplacedThreshold line, use midpoint on runway centerline
+  if (
+    'featureClass' in feature &&
+    (feature.featureClass === 'RunwayThreshold' ||
+      feature.featureClass === 'RunwayDisplacedThreshold') &&
+    pts.length >= 2
+  ) {
+    return [(pts[0][0] + pts[pts.length - 1][0]) / 2, (pts[0][1] + pts[pts.length - 1][1]) / 2];
+  }
+
+  return pts[0];
+}
+
+function findRoutingEndpoint(
+  key: string,
+  datasetFeatures: AnyDO272Feature[],
+  osmFeatures: OsmFeature[]
+): { designator: string; coord: [number, number] | null } {
+  const normalized = key.trim().toLowerCase();
+  const allFeatures: Array<AnyDO272Feature | OsmFeature> = [...datasetFeatures, ...osmFeatures];
+
+  const exactId = allFeatures.find((f) => f.id === key);
+  if (exactId) {
+    return {
+      designator: exactId.designator || exactId.id,
+      coord: extractAnchorCoordinate(exactId),
+    };
+  }
+
+  const exactDesignator = allFeatures.find(
+    (f) => f.designator && f.designator.trim().toLowerCase() === normalized
+  );
+  if (exactDesignator) {
+    return {
+      designator: exactDesignator.designator || exactDesignator.id,
+      coord: extractAnchorCoordinate(exactDesignator),
+    };
+  }
+
+  const partialMatch = allFeatures.find(
+    (f) =>
+      (f.designator && f.designator.toLowerCase().includes(normalized)) ||
+      f.id.toLowerCase().includes(normalized)
+  );
+  if (partialMatch) {
+    return {
+      designator: partialMatch.designator || partialMatch.id,
+      coord: extractAnchorCoordinate(partialMatch),
+    };
+  }
+
+  return { designator: key, coord: null };
+}
+
+export function getOsmTaxiwayLines(osmFeatures: OsmFeature[] = []): OsmFeature[] {
+  return osmFeatures.filter(
+    (f) =>
+      (f.aeroway === 'taxiway' || f.aeroway === 'taxilane') &&
+      f.geometryType === 'LineString' &&
+      Array.isArray(f.coordinates) &&
+      f.coordinates.length >= 2
+  );
+}
+
+interface TaxiSegmentInput {
+  points: [number, number][];
+  label: string;
+  reversible: boolean;
+}
+
 /**
- * Dijkstra / Network Shortest Path Solver on Taxiway Guidance Lines
+ * Dijkstra / Network Shortest Path Solver on actual OSM Taxiways (when loaded)
+ * or DO-272 Taxiway Guidance Lines
  */
 export function calculateTaxiRoute(
   dataset: AerodromeDataset,
   originKey: string,
-  destinationKey: string
+  destinationKey: string,
+  osmFeatures: OsmFeature[] = [],
+  networkPreference: TaxiNetworkPreference = 'auto'
 ): TaxiRouteResult {
-  // Collect guidance line segments
-  const guidanceFeatures = dataset.features.filter(
-    (f) => f.featureClass === 'TaxiwayGuidanceLine' || f.featureClass === 'StandGuidanceLine'
+  const osmTaxiwayLines = getOsmTaxiwayLines(osmFeatures);
+  const curatedGuidanceFeatures = dataset.features.filter(
+    (f) =>
+      (f.featureClass === 'TaxiwayGuidanceLine' ||
+        f.featureClass === 'StandGuidanceLine' ||
+        f.featureClass === 'EnhancedTaxiwayCenterline') &&
+      Array.isArray(f.coordinates) &&
+      Array.isArray(f.coordinates[0])
   );
 
-  // Match origin and destination coordinates
-  const originFeature = dataset.features.find((f) => f.id === originKey || f.designator === originKey);
-  const destFeature = dataset.features.find((f) => f.id === destinationKey || f.designator === destinationKey);
+  const useOsmNetwork =
+    networkPreference === 'osm'
+      ? osmTaxiwayLines.length > 0
+      : networkPreference === 'curated'
+        ? curatedGuidanceFeatures.length === 0 && osmTaxiwayLines.length > 0
+        : osmTaxiwayLines.length > 0;
 
-  let startCoord: [number, number] = dataset.center;
-  let endCoord: [number, number] = [dataset.center[0] + 0.003, dataset.center[1] + 0.003];
+  const segmentInputs: TaxiSegmentInput[] = useOsmNetwork
+    ? osmTaxiwayLines.map((tw) => {
+        const ref = tw.designator?.trim() || tw.tags?.ref?.trim() || tw.tags?.name?.trim() || '';
+        const label = ref
+          ? ref.toLowerCase().startsWith('taxiway')
+            ? ref
+            : `Taxiway ${ref}`
+          : 'Taxiway Connector';
+        return {
+          points: tw.coordinates as [number, number][],
+          label,
+          reversible: true,
+        };
+      })
+    : curatedGuidanceFeatures.map((gf) => ({
+        points: gf.coordinates as [number, number][],
+        label: gf.designator || 'Taxiway Guidance',
+        reversible: gf.properties?.isReversible !== false,
+      }));
 
-  if (originFeature) {
-    if (Array.isArray(originFeature.coordinates[0])) {
-      startCoord = (originFeature.coordinates as [number, number][])[0];
-    } else {
-      startCoord = originFeature.coordinates as [number, number];
-    }
-  }
+  // Resolve origin and destination coordinates (supports DO-272 features and OSM points/ways)
+  const originMatch = findRoutingEndpoint(originKey, dataset.features, osmFeatures);
+  const destMatch = findRoutingEndpoint(destinationKey, dataset.features, osmFeatures);
 
-  if (destFeature) {
-    if (Array.isArray(destFeature.coordinates[0])) {
-      endCoord = (destFeature.coordinates as [number, number][])[0];
-    } else {
-      endCoord = destFeature.coordinates as [number, number];
-    }
-  }
+  const startCoord: [number, number] = originMatch.coord ?? dataset.center;
+  const endCoord: [number, number] =
+    destMatch.coord ?? [dataset.center[0] + 0.003, dataset.center[1] + 0.003];
 
-  // 1. Build Network Graph with snap threshold to connect intersecting guidance lines
+  // 1. Build Spatial Network Graph with grid-accelerated vertex snapping
   const nodes: [number, number][] = [];
-  const SNAP_THRESHOLD_METERS = 20;
+  const SNAP_THRESHOLD_METERS = useOsmNetwork ? 5 : 20;
+  const CELL_DEG = 0.00025;
+  const grid = new Map<string, number[]>();
+
+  function cellKey(lat: number, lon: number): string {
+    return `${Math.floor(lat / CELL_DEG)},${Math.floor(lon / CELL_DEG)}`;
+  }
 
   function getOrCreateNode(pt: [number, number]): number {
-    for (let i = 0; i < nodes.length; i++) {
-      if (haversineDistanceMeters(nodes[i], pt) <= SNAP_THRESHOLD_METERS) {
-        return i;
+    const cx = Math.floor(pt[0] / CELL_DEG);
+    const cy = Math.floor(pt[1] / CELL_DEG);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const bucket = grid.get(`${cx + dx},${cy + dy}`);
+        if (!bucket) continue;
+        for (const idx of bucket) {
+          if (haversineDistanceMeters(nodes[idx], pt) <= SNAP_THRESHOLD_METERS) {
+            return idx;
+          }
+        }
       }
     }
+    const idx = nodes.length;
     nodes.push(pt);
-    return nodes.length - 1;
+    const key = cellKey(pt[0], pt[1]);
+    const list = grid.get(key);
+    if (list) list.push(idx);
+    else grid.set(key, [idx]);
+    return idx;
   }
 
   interface GraphEdge {
     to: number;
     weight: number;
     designator: string;
+    reversible: boolean;
   }
 
   const adj: GraphEdge[][] = [];
+  const endpointNodeIndices = new Set<number>();
 
-  for (const gf of guidanceFeatures) {
-    if (Array.isArray(gf.coordinates) && Array.isArray(gf.coordinates[0])) {
-      const segCoords = gf.coordinates as [number, number][];
-      for (let i = 0; i < segCoords.length - 1; i++) {
-        const u = getOrCreateNode(segCoords[i]);
-        const v = getOrCreateNode(segCoords[i + 1]);
-        if (u === v) continue;
+  function addDirectedEdge(u: number, v: number, weight: number, designator: string, reversible: boolean) {
+    while (adj.length <= Math.max(u, v)) {
+      adj.push([]);
+    }
+    adj[u].push({ to: v, weight, designator, reversible });
+  }
 
-        while (adj.length <= Math.max(u, v)) {
-          adj.push([]);
-        }
+  function addSegmentEdge(u: number, v: number, designator: string, reversible: boolean) {
+    if (u === v) return;
+    const dist = haversineDistanceMeters(nodes[u], nodes[v]);
+    addDirectedEdge(u, v, dist, designator, reversible);
+    if (reversible) {
+      addDirectedEdge(v, u, dist, designator, reversible);
+    }
+  }
 
-        const dist = haversineDistanceMeters(nodes[u], nodes[v]);
-        adj[u].push({ to: v, weight: dist, designator: gf.designator });
-        if (gf.properties?.isReversible !== false) {
-          adj[v].push({ to: u, weight: dist, designator: gf.designator });
-        }
+  function removeDirectedEdge(u: number, v: number) {
+    if (!adj[u]) return;
+    adj[u] = adj[u].filter((e) => e.to !== v);
+  }
+
+  function removeSegmentEdge(u: number, v: number, reversible: boolean) {
+    removeDirectedEdge(u, v);
+    if (reversible) {
+      removeDirectedEdge(v, u);
+    }
+  }
+
+  for (const seg of segmentInputs) {
+    const segCoords = seg.points;
+    let prevNode = -1;
+    for (let i = 0; i < segCoords.length; i++) {
+      const nodeIdx = getOrCreateNode(segCoords[i]);
+      if (i === 0 || i === segCoords.length - 1) {
+        endpointNodeIndices.add(nodeIdx);
+      }
+      if (prevNode !== -1 && prevNode !== nodeIdx) {
+        addSegmentEdge(prevNode, nodeIdx, seg.label, seg.reversible);
+      }
+      prevNode = nodeIdx;
+    }
+  }
+
+  // 2. Connect T-junctions where a polyline endpoint meets the interior of another segment
+  const T_JUNCTION_TOLERANCE_M = useOsmNetwork ? 5 : 20;
+  const undirectedSegments: Array<{ u: number; v: number; designator: string; reversible: boolean }> = [];
+  for (let u = 0; u < adj.length; u++) {
+    for (const edge of adj[u]) {
+      if (u < edge.to || !edge.reversible) {
+        undirectedSegments.push({
+          u,
+          v: edge.to,
+          designator: edge.designator,
+          reversible: edge.reversible,
+        });
       }
     }
   }
 
-  // 2. Identify nearest nodes to startCoord and endCoord
-  let startNodeIdx = -1;
-  let minStartDist = Infinity;
-  let endNodeIdx = -1;
-  let minEndDist = Infinity;
+  // Collect all T-junction splits per segment, then replace parent segments cleanly
+  const splitsBySegment = new Map<number, Array<{ epIdx: number; t: number }>>();
+  for (const epIdx of endpointNodeIndices) {
+    const ep = nodes[epIdx];
+    const connectedNeighbors = new Set((adj[epIdx] || []).map((e) => e.to));
+    for (let sIdx = 0; sIdx < undirectedSegments.length; sIdx++) {
+      const seg = undirectedSegments[sIdx];
+      if (seg.u === epIdx || seg.v === epIdx) continue;
+      if (connectedNeighbors.has(seg.u) && connectedNeighbors.has(seg.v)) continue;
 
-  for (let i = 0; i < nodes.length; i++) {
-    const ds = haversineDistanceMeters(startCoord, nodes[i]);
-    if (ds < minStartDist) {
-      minStartDist = ds;
-      startNodeIdx = i;
-    }
-    const de = haversineDistanceMeters(endCoord, nodes[i]);
-    if (de < minEndDist) {
-      minEndDist = de;
-      endNodeIdx = i;
+      const proj = projectPointOnSegment(ep, nodes[seg.u], nodes[seg.v]);
+      if (proj.t > 0.02 && proj.t < 0.98 && proj.distanceMeters <= T_JUNCTION_TOLERANCE_M) {
+        const list = splitsBySegment.get(sIdx) ?? [];
+        list.push({ epIdx, t: proj.t });
+        splitsBySegment.set(sIdx, list);
+        connectedNeighbors.add(seg.u);
+        connectedNeighbors.add(seg.v);
+      }
     }
   }
+
+  for (const [sIdx, splits] of splitsBySegment.entries()) {
+    const seg = undirectedSegments[sIdx];
+    splits.sort((a, b) => a.t - b.t);
+    removeSegmentEdge(seg.u, seg.v, seg.reversible);
+    let prev = seg.u;
+    for (const sp of splits) {
+      if (sp.epIdx !== prev && sp.epIdx !== seg.v) {
+        addSegmentEdge(prev, sp.epIdx, seg.designator, seg.reversible);
+        prev = sp.epIdx;
+      }
+    }
+    addSegmentEdge(prev, seg.v, seg.designator, seg.reversible);
+  }
+
+  // 3. Snap startCoord and endCoord onto the nearest point along any taxiway segment
+  function snapCoordToNetwork(coord: [number, number]): number {
+    if (nodes.length === 0) return -1;
+
+    let bestDist = Infinity;
+    let bestU = -1;
+    let bestV = -1;
+    let bestT = 0;
+    let bestPoint: [number, number] = coord;
+    let bestDesignator = 'Taxiway';
+    let bestReversible = true;
+
+    for (let u = 0; u < adj.length; u++) {
+      for (const edge of adj[u]) {
+        const proj = projectPointOnSegment(coord, nodes[u], nodes[edge.to]);
+        if (proj.distanceMeters < bestDist) {
+          bestDist = proj.distanceMeters;
+          bestU = u;
+          bestV = edge.to;
+          bestT = proj.t;
+          bestPoint = proj.projected;
+          bestDesignator = edge.designator;
+          bestReversible = edge.reversible;
+        }
+      }
+    }
+
+    if (bestU === -1) {
+      let nearestIdx = 0;
+      let minD = Infinity;
+      for (let i = 0; i < nodes.length; i++) {
+        const d = haversineDistanceMeters(coord, nodes[i]);
+        if (d < minD) {
+          minD = d;
+          nearestIdx = i;
+        }
+      }
+      return nearestIdx;
+    }
+
+    if (bestT <= 0.01) return bestU;
+    if (bestT >= 0.99) return bestV;
+
+    const midIdx = nodes.length;
+    nodes.push(bestPoint);
+    adj.push([]);
+    removeSegmentEdge(bestU, bestV, bestReversible);
+    addSegmentEdge(bestU, midIdx, bestDesignator, bestReversible);
+    addSegmentEdge(midIdx, bestV, bestDesignator, bestReversible);
+    return midIdx;
+  }
+
+  const startNodeIdx = snapCoordToNetwork(startCoord);
+  const endNodeIdx = snapCoordToNetwork(endCoord);
 
   let pathCoordinates: [number, number][] = [];
   const routeSteps: string[] = [];
 
-  // 3. Dijkstra Shortest Path Search
+  // 4. Dijkstra Shortest Path Search using min-heap priority queue
   if (startNodeIdx !== -1 && endNodeIdx !== -1 && nodes.length > 0) {
     if (startNodeIdx === endNodeIdx) {
-      pathCoordinates = [startCoord, nodes[startNodeIdx], endCoord];
-      routeSteps.push(`Depart ${originFeature?.designator || 'Origin'}`);
-      routeSteps.push(`Direct taxi into ${destFeature?.designator || 'Destination'}`);
+      pathCoordinates = [startCoord];
+      if (haversineDistanceMeters(startCoord, nodes[startNodeIdx]) > 1) {
+        pathCoordinates.push(nodes[startNodeIdx]);
+      }
+      if (haversineDistanceMeters(nodes[startNodeIdx], endCoord) > 1) {
+        pathCoordinates.push(endCoord);
+      }
+      if (pathCoordinates.length < 2) {
+        pathCoordinates.push(endCoord);
+      }
+      routeSteps.push(`Depart ${originMatch.designator}`);
+      routeSteps.push(`Direct taxi into ${destMatch.designator}`);
     } else {
-      const dist = new Array(nodes.length).fill(Infinity);
+      const dist = new Array<number>(nodes.length).fill(Infinity);
       const prev = new Array<{ node: number; designator: string } | null>(nodes.length).fill(null);
-      const visited = new Set<number>();
+      const visited = new Uint8Array(nodes.length);
 
       dist[startNodeIdx] = 0;
 
-      for (let step = 0; step < nodes.length; step++) {
-        let u = -1;
-        let minD = Infinity;
-        for (let i = 0; i < nodes.length; i++) {
-          if (!visited.has(i) && dist[i] < minD) {
-            minD = dist[i];
-            u = i;
+      // Binary min-heap of [distance, nodeIndex]
+      const heap: Array<[number, number]> = [[0, startNodeIdx]];
+      const pushHeap = (d: number, n: number) => {
+        heap.push([d, n]);
+        let idx = heap.length - 1;
+        while (idx > 0) {
+          const parent = (idx - 1) >> 1;
+          if (heap[parent][0] <= heap[idx][0]) break;
+          const tmp = heap[parent];
+          heap[parent] = heap[idx];
+          heap[idx] = tmp;
+          idx = parent;
+        }
+      };
+      const popHeap = (): [number, number] | undefined => {
+        if (heap.length === 0) return undefined;
+        const top = heap[0];
+        const last = heap.pop()!;
+        if (heap.length > 0) {
+          heap[0] = last;
+          let idx = 0;
+          while (true) {
+            const left = idx * 2 + 1;
+            const right = left + 1;
+            let smallest = idx;
+            if (left < heap.length && heap[left][0] < heap[smallest][0]) smallest = left;
+            if (right < heap.length && heap[right][0] < heap[smallest][0]) smallest = right;
+            if (smallest === idx) break;
+            const tmp = heap[idx];
+            heap[idx] = heap[smallest];
+            heap[smallest] = tmp;
+            idx = smallest;
           }
         }
+        return top;
+      };
 
-        if (u === -1 || u === endNodeIdx) break;
-        visited.add(u);
+      while (heap.length > 0) {
+        const entry = popHeap()!;
+        const u = entry[1];
+        if (visited[u]) continue;
+        if (u === endNodeIdx) break;
+        visited[u] = 1;
 
         const neighbors = adj[u] || [];
         for (const edge of neighbors) {
-          if (!visited.has(edge.to)) {
+          if (!visited[edge.to]) {
             const newD = dist[u] + edge.weight;
             if (newD < dist[edge.to]) {
               dist[edge.to] = newD;
               prev[edge.to] = { node: u, designator: edge.designator };
+              pushHeap(newD, edge.to);
             }
           }
         }
       }
 
       if (dist[endNodeIdx] !== Infinity) {
-        // Path reconstructed backwards from destination node
         const nodePath: number[] = [];
         const edgeDesignators: string[] = [];
         let curr = endNodeIdx;
@@ -228,12 +568,20 @@ export function calculateTaxiRoute(
         nodePath.reverse();
         edgeDesignators.reverse();
 
-        pathCoordinates = [startCoord, ...nodePath.map((idx) => nodes[idx]), endCoord];
+        const taxiwayPts = nodePath.map((idx) => nodes[idx]);
+        pathCoordinates = [];
+        if (haversineDistanceMeters(startCoord, taxiwayPts[0]) > 1) {
+          pathCoordinates.push(startCoord);
+        }
+        pathCoordinates.push(...taxiwayPts);
+        if (haversineDistanceMeters(taxiwayPts[taxiwayPts.length - 1], endCoord) > 1) {
+          pathCoordinates.push(endCoord);
+        }
 
-        routeSteps.push(`Depart ${originFeature?.designator || 'Hold Point / Stand'}`);
-        // Deduplicate consecutive segments for clean ATC clearances
+        routeSteps.push(`Depart ${originMatch.designator}`);
         const uniqueEdges: string[] = [];
         for (const ed of edgeDesignators) {
+          if (!ed) continue;
           if (uniqueEdges.length === 0 || uniqueEdges[uniqueEdges.length - 1] !== ed) {
             uniqueEdges.push(ed);
           }
@@ -241,16 +589,16 @@ export function calculateTaxiRoute(
         for (const e of uniqueEdges) {
           routeSteps.push(`Taxi via ${e}`);
         }
-        routeSteps.push(`Arrive and hold at ${destFeature?.designator || 'Assigned Stand'}`);
+        routeSteps.push(`Arrive and hold at ${destMatch.designator}`);
       }
     }
   }
 
-  // Graceful fallback if nodes unconnected
+  // Graceful fallback if nodes unconnected or network empty
   if (pathCoordinates.length === 0) {
     pathCoordinates = [startCoord, endCoord];
-    routeSteps.push(`Depart ${originFeature?.designator || 'Origin'}`);
-    routeSteps.push(`Direct taxi link to ${destFeature?.designator || 'Destination'}`);
+    routeSteps.push(`Depart ${originMatch.designator}`);
+    routeSteps.push(`Direct taxi link to ${destMatch.designator} (no connected taxiway segment found)`);
   }
 
   // Calculate total path distance
@@ -279,7 +627,8 @@ export function calculateTaxiRoute(
   const hotSpotsEncountered: string[] = [];
   const hotSpotFeatures = dataset.features.filter((f) => f.featureClass === 'HotSpot');
   for (const hs of hotSpotFeatures) {
-    const hsCoord = (hs.coordinates as [number, number][])[0];
+    const hsCoord = extractAnchorCoordinate(hs);
+    if (!hsCoord) continue;
     for (const pt of pathCoordinates) {
       if (haversineDistanceMeters(hsCoord, pt) < 90) {
         if (!hotSpotsEncountered.includes(hs.designator)) {
@@ -294,8 +643,8 @@ export function calculateTaxiRoute(
   const estimatedTaxiMinutes = Math.max(1, Math.round((totalDistance / taxiSpeedMps / 60) * 10) / 10);
 
   return {
-    origin: originFeature?.designator || originKey,
-    destination: destFeature?.designator || destinationKey,
+    origin: originMatch.designator,
+    destination: destMatch.designator,
     totalDistanceMeters: Math.round(totalDistance),
     estimatedTaxiMinutes,
     pathCoordinates,

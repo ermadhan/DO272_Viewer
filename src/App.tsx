@@ -38,6 +38,11 @@ import {
   setDatabaseEngine as switchDatabaseEngine,
 } from './services/aerodromeApi';
 import { osmCandidateClass, reconcileOsm } from './services/osmReconciliation';
+import {
+  filterSupplementalOsmFeatures,
+  summarizeOsmFeatureTypes,
+} from './services/osmFiltering';
+import { OsmFeatureFilter } from './components/OsmFeatureFilter';
 import { Loader2, RefreshCw } from 'lucide-react';
 
 export default function App() {
@@ -56,6 +61,7 @@ export default function App() {
   const [osmSnapshotId, setOsmSnapshotId] = useState<number | null>(null);
   const [osmSnapshot, setOsmSnapshot] = useState<OsmSnapshot | null>(null);
   const [showOsm, setShowOsm] = useState(true);
+  const [enabledOsmTypes, setEnabledOsmTypes] = useState<string[] | null>(null);
   const [selectedOsm, setSelectedOsm] = useState<OsmFeature | null>(null);
   const [showReview, setShowReview] = useState(false);
 
@@ -99,6 +105,7 @@ export default function App() {
     setOsmSnapshot(null);
     setOsmSnapshotId(null);
     setOsmSnapshots([]);
+    setEnabledOsmTypes(null);
     setSelectedOsm(null);
     Promise.all([getAerodromeDataset(selectedIcao), getOsmSnapshots(selectedIcao)])
       .then(([dataset, snapshots]) => {
@@ -134,11 +141,26 @@ export default function App() {
   const osmGroups = useMemo(() =>
     currentDataset && osmSnapshot ? reconcileOsm(currentDataset, osmSnapshot.dataset.features) : [],
     [currentDataset, osmSnapshot]);
-  const supplementalFeatures = useMemo(() => showOsm
-    ? osmGroups.filter(group => group.status !== 'matched').flatMap(group => group.features)
-    : [], [showOsm, osmGroups]);
+  const allSupplementalFeatures = useMemo(
+    () => osmGroups.filter(group => group.status !== 'matched').flatMap(group => group.features),
+    [osmGroups]
+  );
+  const osmTypeOptions = useMemo(
+    () => summarizeOsmFeatureTypes(allSupplementalFeatures),
+    [allSupplementalFeatures]
+  );
+  const supplementalFeatures = useMemo(
+    () => filterSupplementalOsmFeatures(allSupplementalFeatures, showOsm, enabledOsmTypes),
+    [allSupplementalFeatures, showOsm, enabledOsmTypes]
+  );
   const osmReviewGroups = useMemo(() =>
     osmGroups.filter(group => group.status === 'ambiguous' || group.conflicts.length > 0), [osmGroups]);
+
+  useEffect(() => {
+    if (selectedOsm && !supplementalFeatures.some((feature) => feature.id === selectedOsm.id)) {
+      setSelectedOsm(null);
+    }
+  }, [selectedOsm, supplementalFeatures]);
 
   // Layer Visibility State
   const [layers, setLayers] = useState<LayerVisibilityState>({
@@ -333,17 +355,30 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-4 border-b border-slate-800 bg-slate-900 px-6 py-2 text-xs">
-            <label className="flex items-center gap-2 text-pink-300">
+          <div className="flex flex-wrap items-center gap-4 border-b border-slate-800 bg-slate-900 px-6 py-2 text-xs">
+            <label className="flex items-center gap-2 text-pink-300 cursor-pointer">
               <input type="checkbox" checked={showOsm} onChange={event => setShowOsm(event.target.checked)} />
-              Show supplemental OSM ({showOsm ? supplementalFeatures.length : 'hidden'})
+              Show supplemental OSM (
+              {!showOsm
+                ? 'hidden'
+                : enabledOsmTypes === null
+                  ? supplementalFeatures.length
+                  : `${supplementalFeatures.length}/${allSupplementalFeatures.length}`}
+              )
             </label>
+            <OsmFeatureFilter
+              typeOptions={osmTypeOptions}
+              enabledTypes={enabledOsmTypes}
+              onChangeEnabledTypes={setEnabledOsmTypes}
+              showOsm={showOsm}
+              onEnsureOsmVisible={() => setShowOsm(true)}
+            />
             {osmSnapshots.length > 0 && (
               <>
                 <label className="text-slate-300">
                   Snapshot:{' '}
                   <select className="bg-slate-800 text-white" value={osmSnapshotId ?? ''}
-                    onChange={event => { setSelectedOsm(null); setOsmSnapshotId(Number(event.target.value)); }}>
+                    onChange={event => { setSelectedOsm(null); setEnabledOsmTypes(null); setOsmSnapshotId(Number(event.target.value)); }}>
                     {osmSnapshots.map(snapshot => (
                       <option key={snapshot.id} value={snapshot.id}>
                         {snapshot.capturedAt || 'Legacy — time unknown'} ({snapshot.featureCount})
